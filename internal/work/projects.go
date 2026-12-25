@@ -45,6 +45,49 @@ func visibleClause(s *tenant.Scope, args *[]any) string {
 // internal/reports): a predicate over `projects p`, its parameters appended to args.
 func VisibleProjectsSQL(s *tenant.Scope, args *[]any) string { return visibleClause(s, args) }
 
+// MemberIssuesSQL is the issue-tracker rows (table or alias rep, `reports`) a MEMBER may read, as a
+// predicate whose parameters are appended to args: the workspace-level issues, those of a project they
+// have full access to, and the issue of a task that is granted or assigned to them. Every issue has a
+// card (task_id), so this is the rule taskClause applies to the task rows these issues mirror: a project
+// reached through one task shows that task and nothing else of it. A project-scoped token's limit is
+// added by the caller (projectLimit), as it is for every query that does not go through visibleClause.
+func MemberIssuesSQL(rep string, s *tenant.Scope, args *[]any) string {
+	*args = append(*args, s.UserID)
+	u := len(*args)
+	return fmt.Sprintf(`(%[1]s.project_id IS NULL
+		OR EXISTS (SELECT 1 FROM projects p WHERE p.workspace_id = %[1]s.workspace_id AND p.id = %[1]s.project_id AND %[2]s)
+		OR EXISTS (SELECT 1 FROM tasks it WHERE it.workspace_id = %[1]s.workspace_id AND it.id = %[1]s.task_id AND (%[3]s)))`,
+		rep, fullAccessSQL(u), taskGrantSQL("it", u))
+}
+
+// projectLimit is the project-scoped MCP token's limit as a SQL fragment: " AND col = ANY($n)", or
+// nothing when the caller has no such limit. col holds a project id. It is not a role rule (the role's
+// clause still says what that role may see): it only takes away what the token was never given, and it
+// goes on every query that reads rows of other projects by something other than visibleClause.
+func projectLimit(s *tenant.Scope, col string, args *[]any) string {
+	if len(s.ProjectIDs) == 0 {
+		return ""
+	}
+	*args = append(*args, s.ProjectIDs)
+	return fmt.Sprintf(" AND %s = ANY($%d::text[])", col, len(*args))
+}
+
+// outsideLimit: a project-scoped token has no business with a row of this project (nil: no project
+// at all). Without a limit nothing is outside.
+func outsideLimit(s *tenant.Scope, project *string) bool {
+	return len(s.ProjectIDs) > 0 && (project == nil || !idIn(s.ProjectIDs, *project))
+}
+
+// idIn: id is one of ids.
+func idIn(ids []string, id string) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
 func roleVisibleClause(s *tenant.Scope, args *[]any) string {
 	if atLeast(s, authz.Manager) {
 		return "TRUE"
@@ -103,17 +146,22 @@ func taskGrantSQL(t string, u int) string {
 }
 
 // taskClause is visibleClause for a task row t joined to its project p: full access to the
-// project, or this very task is granted to / assigned to the caller.
+// project, or this very task is granted to / assigned to the caller. A project-scoped token
+// narrows every role to its projects, managers and above included.
 func taskClause(s *tenant.Scope, args *[]any) string {
-	if atLeast(s, authz.Manager) {
-		return "TRUE"
-	}
 	if !atLeast(s, authz.Member) {
-		return visibleClause(s, args) // a customer: every task of the projects they can see (MH-1176)
+		return visibleClause(s, args) // a customer: every task of the projects they can see (MH-1176), the token's limit included
 	}
-	*args = append(*args, s.UserID)
-	u := len(*args)
-	return "(" + fullAccessSQL(u) + " OR " + taskGrantSQL("t", u) + ")"
+	clause := "TRUE"
+	if !atLeast(s, authz.Manager) {
+		*args = append(*args, s.UserID)
+		u := len(*args)
+		clause = "(" + fullAccessSQL(u) + " OR " + taskGrantSQL("t", u) + ")"
+	}
+	if limit := projectLimit(s, "t.project_id", args); limit != "" {
+		return "(" + clause + limit + ")"
+	}
+	return clause
 }
 
 // hasFullAccess reports whether the caller sees the whole project (not only granted tasks).

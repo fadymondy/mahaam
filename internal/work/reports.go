@@ -269,13 +269,39 @@ func (sv *Service) memberNames(ctx context.Context, ws string) map[string]string
 	return out
 }
 
-// reportScope applies the caller's limits to q: a member's report is their own time.
+// reportScope applies the caller's limits to q: a member's report is their own time, and a
+// project-scoped token's report is the time of its projects.
 func reportScope(s *tenant.Scope, q *ReportQuery) (ownOnly bool) {
+	limitProjects(s, q)
 	if authz.Can(s.Role, authz.ReportsAll) {
 		return false
 	}
 	q.Users = []string{s.UserID}
 	return true
+}
+
+// noProject is a project filter nothing matches (an empty filter means "every project").
+const noProject = "-"
+
+// limitProjects narrows q's project filter to a project-scoped token's projects.
+func limitProjects(s *tenant.Scope, q *ReportQuery) {
+	if len(s.ProjectIDs) == 0 {
+		return
+	}
+	if len(q.Projects) == 0 {
+		q.Projects = append([]string(nil), s.ProjectIDs...)
+		return
+	}
+	kept := make([]string, 0, len(q.Projects))
+	for _, id := range q.Projects {
+		if idIn(s.ProjectIDs, id) {
+			kept = append(kept, id)
+		}
+	}
+	q.Projects = kept
+	if len(q.Projects) == 0 {
+		q.Projects = []string{noProject}
+	}
 }
 
 // TimeReport aggregates tracked time (see the package comment above for the rules).
