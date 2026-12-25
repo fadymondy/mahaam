@@ -2,10 +2,12 @@ package work
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/fadymondy/mahaam/internal/authz"
 	"github.com/fadymondy/mahaam/internal/tenant"
 )
 
@@ -122,7 +124,10 @@ type SyncTimeEntry struct {
 // should not try to arrive in a single response.
 const syncLimit = 500
 
-// Sync returns everything in the caller's workspace that changed after `since`, plus tombstones.
+// Sync returns everything in the caller's workspace that changed after `since`, plus tombstones,
+// limited to what the caller may read: each collector below takes the rows its list route would give
+// this caller (the role's project rule, the task rule, a project-scoped token's limit), so a delta
+// agrees with the list routes.
 //
 // A zero `since` means "everything", which is how a client bootstraps — same code path as a delta,
 // so the first sync is exercised by every test of the second.
@@ -160,26 +165,29 @@ func (sv *Service) Sync(ctx context.Context, since time.Time) (*SyncPage, error)
 	return page, nil
 }
 
-// sinceArgs: a zero time means "from the beginning". Saying so with a separate query, rather
-// than comparing every row against year 1, keeps the planner on the (workspace_id, updated_at)
-// index instead of a sequential scan of the table.
-func sinceArgs(ws string, since time.Time) (string, []any) {
+// sinceClause is " AND <col> > $n" for a delta and nothing for a first sync: a zero time means "from
+// the beginning", and saying so without a predicate, rather than comparing every row against year 1,
+// keeps the planner on the (workspace_id, updated_at) index instead of a sequential scan.
+func sinceClause(col string, since time.Time, args *[]any) string {
 	if since.IsZero() {
-		return "", []any{ws}
+		return ""
 	}
-	return " AND updated_at > $2", []any{ws, since.UTC()}
+	*args = append(*args, since.UTC())
+	return fmt.Sprintf(" AND %s > $%d", col, len(*args))
 }
 
 // ---- collectors ---------------------------------------------------------------------------
 //
-// One per entity, each a plain query against its own table. No joins: a delta is identity and
-// state, and anything that needs a join belongs in the detail route the client calls for the one
-// row it opened.
+// One per entity. A delta is identity and state, so a collector joins nothing for display, but it
+// reads the same rows the list route of its entity gives this caller: visibleClause for projects,
+// taskClause for tasks and for the comments of those tasks, issueClause for issues, and a
+// project-scoped token's limit on all of them.
 
 func (sv *Service) syncProjects(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
-	where, args := sinceArgs(s.WorkspaceID, since)
-	rows, err := sv.DB.QueryContext(ctx, `SELECT id, name, color, status, client_id, archived_at IS NOT NULL, updated_at
-		FROM projects WHERE workspace_id = $1`+where+` ORDER BY updated_at LIMIT 500`, args...)
+	args := []any{s.WorkspaceID}
+	where := sinceClause("p.updated_at", since, &args) + " AND " + visibleClause(s, &args)
+	rows, err := sv.DB.QueryContext(ctx, `SELECT p.id, p.name, p.color, p.status, p.client_id, p.archived_at IS NOT NULL, p.updated_at
+		FROM projects p WHERE p.workspace_id = $1`+where+` ORDER BY p.updated_at LIMIT 500`, args...)
 	if err != nil {
 		return err
 	}
@@ -196,9 +204,11 @@ func (sv *Service) syncProjects(ctx context.Context, s *tenant.Scope, since time
 }
 
 func (sv *Service) syncTasks(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
-	where, args := sinceArgs(s.WorkspaceID, since)
-	rows, err := sv.DB.QueryContext(ctx, `SELECT id, key, project_id, status_id, title, priority, due_at, completed_at, updated_at
-		FROM tasks WHERE workspace_id = $1`+where+` ORDER BY updated_at LIMIT 500`, args...)
+	args := []any{s.WorkspaceID}
+	where := sinceClause("t.updated_at", since, &args) + " AND " + taskClause(s, &args)
+	rows, err := sv.DB.QueryContext(ctx, `SELECT t.id, t.key, t.project_id, t.status_id, t.title, t.priority, t.due_at, t.completed_at, t.updated_at
+		FROM tasks t JOIN projects p ON p.workspace_id = t.workspace_id AND p.id = t.project_id
+		WHERE t.workspace_id = $1`+where+` ORDER BY t.updated_at LIMIT 500`, args...)
 	if err != nil {
 		return err
 	}
@@ -214,10 +224,31 @@ func (sv *Service) syncTasks(ctx context.Context, s *tenant.Scope, since time.Ti
 	return rows.Err()
 }
 
+// issueClause is the issues (reports r) a caller may read, as a leading " AND ..." (or nothing): every
+// issue for a manager or above; for a member what MemberIssuesSQL gives (the workspace-level issues,
+// those of a project they have full access to, the issue of a task given to them); only the issues of
+// the projects they can see for a customer; and, whatever the role, only the issues of its projects for
+// a project-scoped token (a workspace-level issue belongs to none).
+func issueClause(s *tenant.Scope, args *[]any) string {
+	limited := len(s.ProjectIDs) > 0
+	if atLeast(s, authz.Manager) && !limited {
+		return ""
+	}
+	if atLeast(s, authz.Member) && !atLeast(s, authz.Manager) {
+		return " AND " + MemberIssuesSQL("r", s, args) + projectLimit(s, "r.project_id", args)
+	}
+	seen := "r.project_id IN (SELECT p.id FROM projects p WHERE p.workspace_id = r.workspace_id AND " + visibleClause(s, args) + ")"
+	if limited || !atLeast(s, authz.Member) {
+		return " AND " + seen
+	}
+	return " AND (r.project_id IS NULL OR " + seen + ")"
+}
+
 func (sv *Service) syncIssues(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
-	where, args := sinceArgs(s.WorkspaceID, since)
-	rows, err := sv.DB.QueryContext(ctx, `SELECT key, title, status, state, priority, issue_type, project_id, updated_at
-		FROM reports WHERE workspace_id = $1`+where+` ORDER BY updated_at LIMIT 500`, args...)
+	args := []any{s.WorkspaceID}
+	where := sinceClause("r.updated_at", since, &args) + issueClause(s, &args)
+	rows, err := sv.DB.QueryContext(ctx, `SELECT r.key, r.title, r.status, r.state, r.priority, r.issue_type, r.project_id, r.updated_at
+		FROM reports r WHERE r.workspace_id = $1`+where+` ORDER BY r.updated_at LIMIT 500`, args...)
 	if err != nil {
 		return err
 	}
@@ -234,9 +265,14 @@ func (sv *Service) syncIssues(ctx context.Context, s *tenant.Scope, since time.T
 }
 
 func (sv *Service) syncComments(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
-	where, args := sinceArgs(s.WorkspaceID, since)
-	rows, err := sv.DB.QueryContext(ctx, `SELECT id, task_id, author_id, body, updated_at
-		FROM task_comments WHERE workspace_id = $1`+where+` ORDER BY updated_at LIMIT 500`, args...)
+	// The comments of the tasks this caller can read, by the same rule as the task list.
+	args := []any{s.WorkspaceID}
+	where := sinceClause("c.updated_at", since, &args) + " AND " + taskClause(s, &args)
+	rows, err := sv.DB.QueryContext(ctx, `SELECT c.id, c.task_id, c.author_id, c.body, c.updated_at
+		FROM task_comments c
+		JOIN tasks t ON t.workspace_id = c.workspace_id AND t.id = c.task_id
+		JOIN projects p ON p.workspace_id = t.workspace_id AND p.id = t.project_id
+		WHERE c.workspace_id = $1`+where+` ORDER BY c.updated_at LIMIT 500`, args...)
 	if err != nil {
 		return err
 	}
@@ -253,14 +289,14 @@ func (sv *Service) syncComments(ctx context.Context, s *tenant.Scope, since time
 }
 
 func (sv *Service) syncTimeEntries(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
-	where, args := sinceArgs(s.WorkspaceID, since)
-	// Only the caller's own entries. A member must not learn what everyone else worked on just
-	// because they asked for a delta rather than a list — the list routes scope by user and this
-	// has to agree with them.
+	// Only the caller's own entries (and, for a project-scoped token, those of its projects). A member
+	// must not learn what everyone else worked on just because they asked for a delta rather than a
+	// list — the list routes scope by user and this has to agree with them.
+	args := []any{s.WorkspaceID, s.UserID}
+	where := sinceClause("updated_at", since, &args) + projectLimit(s, "project_id", &args)
 	rows, err := sv.DB.QueryContext(ctx, `SELECT id, project_id, task_id, description, started_at, ended_at,
 		duration_s, billable, updated_at FROM time_entries
-		WHERE workspace_id = $1 AND user_id = `+userArg(since)+where+` ORDER BY updated_at LIMIT 500`,
-		append(args, s.UserID)...)
+		WHERE workspace_id = $1 AND user_id = $2`+where+` ORDER BY updated_at LIMIT 500`, args...)
 	if err != nil {
 		return err
 	}
@@ -277,18 +313,15 @@ func (sv *Service) syncTimeEntries(ctx context.Context, s *tenant.Scope, since t
 	return rows.Err()
 }
 
-// userArg: the user placeholder lands after the workspace and, when present, the since value.
-func userArg(since time.Time) string {
-	if since.IsZero() {
-		return "$2"
-	}
-	return "$3"
-}
-
 func (sv *Service) syncDeletions(ctx context.Context, s *tenant.Scope, since time.Time, page *SyncPage) error {
 	// A first sync has nothing to forget. Sending every tombstone a workspace ever produced would
 	// be a large answer to a question nobody asked.
 	if since.IsZero() {
+		return nil
+	}
+	// A tombstone carries no project and no person, so it cannot be narrowed to what a caller may
+	// see: only a manager or above, on a token with no project limit, is told what was deleted.
+	if !atLeast(s, authz.Manager) || len(s.ProjectIDs) > 0 {
 		return nil
 	}
 	rows, err := sv.DB.QueryContext(ctx, `SELECT entity, entity_id, deleted_at FROM deletions

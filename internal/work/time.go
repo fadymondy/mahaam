@@ -206,6 +206,11 @@ func (sv *Service) resolveTarget(ctx context.Context, s *tenant.Scope, projectRe
 			return nil, err
 		}
 	}
+	// A project-scoped token records time on its own projects: with no project and no task the entry
+	// would belong to nobody in its scope, and it could not read it back.
+	if p == nil && len(s.ProjectIDs) > 0 {
+		return nil, invalid("a project-limited token must name a project or task")
+	}
 	if p != nil {
 		if p.ArchivedAt != nil {
 			return nil, invalid("%s is archived — restore it to track time on it", p.Name)
@@ -271,9 +276,11 @@ func lockPerson(ctx context.Context, tx *sql.Tx, ws, user string) (time.Time, er
 // stopWhere ends userID's running entries matching cond (SQL over time_entries, args from $4 on) at
 // `at` (inside tx, under lockPerson) and records each. It returns the stopped ids, oldest first.
 func stopWhere(ctx context.Context, tx *sql.Tx, s *tenant.Scope, userID string, at time.Time, cond string, args ...any) ([]string, error) {
+	all := append([]any{s.WorkspaceID, userID, at}, args...)
+	limit := projectLimit(s, "project_id", &all)
 	rows, err := tx.QueryContext(ctx, `UPDATE time_entries SET ended_at = $3, updated_at = now()
-		WHERE workspace_id = $1 AND user_id = $2 AND ended_at IS NULL AND (` + cond + `)
-		RETURNING id, project_id, task_id, started_at`, append([]any{s.WorkspaceID, userID, at}, args...)...)
+		WHERE workspace_id = $1 AND user_id = $2 AND ended_at IS NULL AND (`+cond+`)`+limit+`
+		RETURNING id, project_id, task_id, started_at`, all...)
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +358,7 @@ func (sv *Service) entry(ctx context.Context, s *tenant.Scope, id string) (*Time
 	if err != nil {
 		return nil, err
 	}
-	if e.UserID != s.UserID && !authz.Can(s.Role, authz.TimeManage) {
+	if (e.UserID != s.UserID && !authz.Can(s.Role, authz.TimeManage)) || outsideLimit(s, e.ProjectID) {
 		return nil, notFound("time entry")
 	}
 	return e, nil
@@ -549,9 +556,11 @@ func (sv *Service) StopTimer(ctx context.Context, in StopInput) (*TimeEntry, err
 // error listing them); with none it falls back to the human timer, as before. A human caller stops
 // the human timer, and is told about agent timers if that is all there is.
 func (sv *Service) stopDefault(ctx context.Context, tx *sql.Tx, s *tenant.Scope, who string, now time.Time) ([]string, error) {
+	args := []any{s.WorkspaceID, who}
+	limit := projectLimit(s, "e.project_id", &args)
 	rows, err := tx.QueryContext(ctx, `SELECT e.id, coalesce(t.key, ''), e.description
 		FROM time_entries e LEFT JOIN tasks t ON t.workspace_id = e.workspace_id AND t.id = e.task_id
-		WHERE e.workspace_id = $1 AND e.user_id = $2 AND e.ended_at IS NULL AND e.source = 'mcp' ORDER BY e.started_at`, s.WorkspaceID, who)
+		WHERE e.workspace_id = $1 AND e.user_id = $2 AND e.ended_at IS NULL AND e.source = 'mcp'`+limit+` ORDER BY e.started_at`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -613,8 +622,9 @@ func (sv *Service) RunningTimers(ctx context.Context, userRef string) ([]TimeEnt
 	if err != nil {
 		return nil, err
 	}
-	rows, err := sv.DB.QueryContext(ctx, entrySelect+`WHERE e.workspace_id = $1 AND e.user_id = $2 AND e.ended_at IS NULL ORDER BY (e.source = 'mcp'), e.started_at`,
-		s.WorkspaceID, who)
+	args := []any{s.WorkspaceID, who}
+	limit := projectLimit(s, "e.project_id", &args)
+	rows, err := sv.DB.QueryContext(ctx, entrySelect+`WHERE e.workspace_id = $1 AND e.user_id = $2 AND e.ended_at IS NULL`+limit+` ORDER BY (e.source = 'mcp'), e.started_at`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -853,7 +863,7 @@ func (sv *Service) editable(ctx context.Context, s *tenant.Scope, id string) (*r
 	if err != nil {
 		return nil, err
 	}
-	if r.UserID != s.UserID && !authz.Can(s.Role, authz.TimeManage) {
+	if (r.UserID != s.UserID && !authz.Can(s.Role, authz.TimeManage)) || outsideLimit(s, r.ProjectID) {
 		return nil, notFound("time entry")
 	}
 	if err := require(s, authz.TimeTrack); err != nil {
@@ -1107,6 +1117,7 @@ func (sv *Service) ListTimeEntries(ctx context.Context, f EntryFilter) ([]TimeEn
 		args = append(args, p.ID)
 		where += " AND e.project_id = $" + itoa(len(args))
 	}
+	where += projectLimit(s, "e.project_id", &args)
 	limit := f.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 500

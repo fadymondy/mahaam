@@ -249,6 +249,11 @@ func filterSQL(ctx context.Context, workspaceID string, f Filter) (string, []any
 	if c, ok := customer(ctx); ok {
 		q += " AND project_id IN (SELECT p.id FROM projects p WHERE p.workspace_id = $1 AND " + work.VisibleProjectsSQL(c, &args) + ")"
 	}
+	if m, ok := member(ctx); ok {
+		// A member works the issues of the projects they can open, the workspace-level ones and the
+		// issue of a task given to them; nothing else of a project they reach through one task.
+		q += " AND " + work.MemberIssuesSQL("reports", m, &args)
+	}
 	if f.CustomerView || !f.IncludeBoard {
 		q += " AND NOT from_board"
 	}
@@ -274,22 +279,38 @@ func Find(ctx context.Context, db *sql.DB, workspaceID, ref string) (*Report, er
 		return nil, sql.ErrNoRows
 	}
 	if err == nil {
+		// A customer reaches only issues of the projects they can see; a member, those and the
+		// workspace-level ones. Anything else answers as if it did not exist.
 		if c, ok := customer(ctx); ok {
 			if r.ProjectID == nil {
 				return nil, sql.ErrNoRows
 			}
-			args := []any{workspaceID, *r.ProjectID}
-			var seen bool
-			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM projects p WHERE p.workspace_id = $1 AND p.id = $2 AND `+
-				work.VisibleProjectsSQL(c, &args)+`)`, args...).Scan(&seen); err != nil {
+			if seen, err := projectSeen(ctx, db, workspaceID, c, *r.ProjectID); err != nil {
 				return nil, err
+			} else if !seen {
+				return nil, sql.ErrNoRows
 			}
-			if !seen {
+		} else if m, ok := member(ctx); ok {
+			args := []any{workspaceID, r.ID}
+			var seen bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reports WHERE reports.workspace_id = $1 AND reports.id = $2 AND `+
+				work.MemberIssuesSQL("reports", m, &args)+`)`, args...).Scan(&seen); err != nil {
+				return nil, err
+			} else if !seen {
 				return nil, sql.ErrNoRows
 			}
 		}
 	}
 	return r, err
+}
+
+// projectSeen: the caller can see this project (work.VisibleProjectsSQL, the one project rule).
+func projectSeen(ctx context.Context, db *sql.DB, workspaceID string, s *tenant.Scope, projectID string) (bool, error) {
+	args := []any{workspaceID, projectID}
+	var seen bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM projects p WHERE p.workspace_id = $1 AND p.id = $2 AND `+
+		work.VisibleProjectsSQL(s, &args)+`)`, args...).Scan(&seen)
+	return seen, err
 }
 
 // customer is the calling scope when it is a customer (the client role). A customer works on the
@@ -299,6 +320,12 @@ func Find(ctx context.Context, db *sql.DB, workspaceID, ref string) (*Report, er
 func customer(ctx context.Context) (*tenant.Scope, bool) {
 	s, ok := tenant.From(ctx)
 	return s, ok && s.Role == string(authz.Client)
+}
+
+// member is the calling scope when it is a member (neither a manager nor a customer).
+func member(ctx context.Context) (*tenant.Scope, bool) {
+	s, ok := tenant.From(ctx)
+	return s, ok && s.Role == string(authz.Member)
 }
 
 // scopedProjects is the project limit of a project-scoped MCP token (tenant.Scope.ProjectIDs).

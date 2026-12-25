@@ -124,7 +124,10 @@ func (sv *Service) WorkspaceActivity(ctx context.Context, limit int) ([]Activity
 	if err := require(s, authz.ActivityRead); err != nil {
 		return nil, err
 	}
-	return sv.listActivity(ctx, s, "", nil, limit)
+	// A project-scoped token reads the entries of its projects only (workspace-level ones belong to no project).
+	args := []any{s.WorkspaceID}
+	where := projectLimit(s, "project_id", &args)
+	return sv.listActivity(ctx, s, where, args[1:], limit)
 }
 
 // ProjectActivity is one project's feed, including its tasks' entries.

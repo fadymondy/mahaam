@@ -149,8 +149,10 @@ func (sv *Service) Timesheet(ctx context.Context, userRef, ref string) (*Timeshe
 	for i := 0; i < 7; i++ {
 		ts.Days[i] = bounds[i].Format("2006-01-02")
 	}
+	sheetArgs := []any{s.WorkspaceID, who, bounds[7].UTC(), bounds[0].UTC()}
+	sheetLimit := projectLimit(s, "e.project_id", &sheetArgs)
 	rows, err := sv.DB.QueryContext(ctx, entrySelect+`WHERE e.workspace_id = $1 AND e.user_id = $2 AND e.started_at < $3
-		AND (e.ended_at IS NULL OR e.ended_at > $4) ORDER BY e.started_at`, s.WorkspaceID, who, bounds[7].UTC(), bounds[0].UTC())
+		AND (e.ended_at IS NULL OR e.ended_at > $4)`+sheetLimit+` ORDER BY e.started_at`, sheetArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -277,9 +279,10 @@ func (sv *Service) TeamTimesheet(ctx context.Context, ref string) (*TeamTimeshee
 		tt.Members = append(tt.Members, r)
 	}
 	mrows.Close()
+	teamArgs := []any{s.WorkspaceID, bounds[7].UTC(), bounds[0].UTC()}
+	teamLimit := projectLimit(s, "project_id", &teamArgs)
 	rows, err := sv.DB.QueryContext(ctx, `SELECT user_id, started_at, ended_at, billable FROM time_entries
-		WHERE workspace_id = $1 AND started_at < $2 AND (ended_at IS NULL OR ended_at > $3)`,
-		s.WorkspaceID, bounds[7].UTC(), bounds[0].UTC())
+		WHERE workspace_id = $1 AND started_at < $2 AND (ended_at IS NULL OR ended_at > $3)`+teamLimit, teamArgs...)
 	if err != nil {
 		return nil, err
 	}
